@@ -26,6 +26,7 @@ import android.widget.RelativeLayout;
 import org.libpag.PAGComposition;
 import org.libpag.PAGFile;
 import org.libpag.PAGImage;
+import org.libpag.PAGLayer;
 import org.libpag.PAGPlayer;
 import org.libpag.PAGSurface;
 import org.libpag.PAGText;
@@ -87,19 +88,19 @@ public class APIsDetailActivity extends AppCompatActivity {
         switch (index) {
             // Basic usage
             case 0:
-//                pagFile1 = PAGFile.Load(getAssets(), "replacement.pag");
-//                pagView.setComposition(pagFile1);
-//                exportButton.setVisibility(View.VISIBLE);
+                pagFile1 = PAGFile.Load(getAssets(), "replacement.pag");
+                pagView.setComposition(pagFile1);
+                exportButton.setVisibility(View.VISIBLE);
                 break;
             // Replace text in pag file
             case 1:
-//                pagFile1 = PAGFile.Load(getAssets(), "test2.pag");
-//                testEditText(pagFile1, pagView);
-//                pagView.setComposition(pagFile1);
+                pagFile1 = PAGFile.Load(getAssets(), "test2.pag");
+                testEditText(pagFile1, pagView);
+                pagView.setComposition(pagFile1);
                 break;
             // Replace image in pag file
             case 2:
-                pagFile1 = PAGFile.Load(getAssets(), "slides 3.pag");
+                pagFile1 = PAGFile.Load(getAssets(), "slides 3.2.pag");
                 testReplaceImage(pagFile1, pagView);
                 pagView.setComposition(pagFile1);
                 break;
@@ -119,12 +120,12 @@ public class APIsDetailActivity extends AppCompatActivity {
                 pagView.setComposition(pagComposition);
                 break;
             case 5:
-                PAGFile pagFile = PAGFile.Load(getAssets(), "test2.pag");
+                PAGFile pagFile = PAGFile.Load(getAssets(), "slides 3.2.pag");
                 pagComposition = PAGComposition.Make(pagFile.width(), pagFile.height());
                 // Chơi 1~3 giây
                 pagFile.setTimeStretchMode(PAGTimeStretchMode.None);
-                pagFile.setStartTime(-1000000);
-                pagFile.setDuration(3000000);
+                //pagFile.setStartTime(-1000000);
+                //pagFile.setDuration(3000000);
                 pagComposition.addLayer(pagFile);
                 pagView.setComposition(pagComposition);
                 break;
