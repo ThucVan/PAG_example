@@ -2,12 +2,11 @@ package com.android.pagexample;
 
 import android.content.Intent;
 import android.os.Bundle;
+import android.view.WindowManager;
 
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
-
-import android.view.WindowManager;
 
 import com.android.pagexample.demo.DemoActivity;
 
@@ -22,7 +21,10 @@ public class MainActivity extends AppCompatActivity implements SimpleListAdapter
             "5 - Render an interval of the pag file",
             "6 - Render Multiple PAGImageView",
             "7 - Render PAGImageView in list",
-            "8 - Render demo"
+            "8 - Render demo",
+            "9 - Thumb",
+            "10 - Preview",
+            "11 - PAGView in RecyclerView"
     };
 
     @Override
@@ -62,6 +64,15 @@ public class MainActivity extends AppCompatActivity implements SimpleListAdapter
                 break;
             case 8:
                 startActivity(new Intent(MainActivity.this, DemoActivity.class));
+                break;
+            case 9:
+                startActivity(new Intent(MainActivity.this, ThumbListActivity.class));
+                break;
+            case 10:
+                startActivity(new Intent(MainActivity.this, PreviewActivity.class));
+                break;
+            case 11:
+                startActivity(new Intent(MainActivity.this, DetailActivity.class));
                 break;
             default:
                 break;

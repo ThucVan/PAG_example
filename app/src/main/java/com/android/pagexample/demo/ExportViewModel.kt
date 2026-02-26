@@ -19,6 +19,7 @@ import com.arthenica.ffmpegkit.ReturnCode
 import android.media.MediaExtractor
 import android.media.MediaPlayer
 import com.arthenica.ffmpegkit.FFprobeKit
+import com.arthenica.ffmpegkit.Statistics
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +27,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.libpag.PAGFile
 import org.libpag.PAGPlayer
@@ -37,6 +39,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import javax.inject.Inject
+import kotlin.coroutines.resumeWithException
 
 @HiltViewModel
 class ExportViewModel @Inject constructor(
@@ -60,132 +63,116 @@ class ExportViewModel @Inject constructor(
                 val videoPath = prepareEncoder(pagFile)
                 val totalFrames = (pagFile.duration() * pagFile.frameRate() / 1000000).toInt()
                 for (i in 0..<totalFrames) {
-                    // Feed any pending encoder output into the muxer.
                     drainEncoder(false)
-                    generateSurfaceFrame(pagFile,i)
-                    if (VERBOSE) Log.d(
-                        TAG,
-                        "sending frame " + i + " to encoder"
-                    )
+                    generateSurfaceFrame(pagFile, i)
+                    if (VERBOSE) Log.d(TAG, "sending frame $i to encoder")
                 }
                 drainEncoder(true)
                 releaseEncoder()
 
                 val audioFile = copyAudio(audioUri)
-                val outputFile = File(context.filesDir, "result.mp4")
-                outputFile.createNewFile()
+                val outputFile = File(context.filesDir, "result.mp4").also { it.createNewFile() }
 
-                if (!File(videoPath).exists()) {
-                    Log.e(TAG, "Video file không tồn tại: $videoPath")
-                }
+                if (!File(videoPath).exists()) Log.e(TAG, "Video file không tồn tại: $videoPath")
                 val videoSize = File(videoPath).length() / (1024 * 1024) // MB
                 Log.d(TAG, "Video file size: $videoSize MB")
 
-                if (!File(audioFile.absolutePath).exists()) {
-                    Log.e(TAG, "Audio file không tồn tại: ${audioFile.absolutePath}")
-                }
+                if (!audioFile.exists()) Log.e(TAG, "Audio file không tồn tại: ${audioFile.absolutePath}")
                 val audioSize = audioFile.length() / (1024 * 1024) // MB
                 Log.d(TAG, "Audio file size: $audioSize MB")
 
                 val probeSession = FFprobeKit.execute("-i $videoPath -show_format -show_streams -print_format json")
-                val probeOutput = probeSession.output
-                Log.d(TAG, "FFprobe output: $probeOutput")
+                Log.d(TAG, "FFprobe output: ${probeSession.output}")
 
                 if (probeSession.returnCode.isValueError) {
                     Log.e(TAG, "FFprobe failed: ${probeSession.failStackTrace}")
-                    // Ở đây bạn có thể return hoặc alert user file invalid
                 }
 
-                val mediaPlayer = MediaPlayer()
-                try {
-                    mediaPlayer.setDataSource(videoPath)
-                    mediaPlayer.prepare()
-                    Log.d(TAG, "MP4 valid, duration: ${mediaPlayer.duration}ms")
-                } catch (e: Exception) {
-                    Log.e(TAG, "MediaPlayer $videoPath error: ${e.message}")
-                } finally {
-                    mediaPlayer.release()
+                val mediaPlayer = MediaPlayer().apply {
+                    try {
+                        setDataSource(videoPath)
+                        prepare()
+                        Log.d(TAG, "MP4 valid, duration: ${duration}ms")
+                    } catch (e: Exception) {
+                        Log.e(TAG, "MediaPlayer $videoPath error: ${e.message}")
+                    } finally {
+                        release()
+                    }
                 }
 
                 val file = File(videoPath)
-                val bytes = ByteArray(32)  // Đọc 32 bytes đầu
+                val bytes = ByteArray(32)
                 FileInputStream(file).use { it.read(bytes) }
                 Log.d(TAG, "Hex dump đầu file: ${bytes.joinToString(" ") { "%02x".format(it) }}")
 
-                val repairedPath = File(context.cacheDir, "repaired_test.mp4").absolutePath
-                File(repairedPath).createNewFile()
-                val fileSize = File(videoPath).length()
+                val repairedPath = File(context.cacheDir, "repaired_test.mp4").absolutePath.also { File(it).createNewFile() }
+                val fileSize = file.length()
                 val repairCommand = arrayOf(
-                    "-y",
-                    "-probesize", fileSize.toString(),  // Đọc full size
-                    "-analyzeduration", "2147483647",   // Max analyze
-                    "-fflags", "+ignidx+nobuffer",      // Ignore index, no buffer
-                    "-i", videoPath,
-                    "-c", "copy",
-                    "-movflags", "+faststart",
-                    repairedPath
+                    "-y", "-probesize", fileSize.toString(), "-analyzeduration", "2147483647",
+                    "-fflags", "+ignidx+nobuffer", "-i", videoPath, "-c", "copy",
+                    "-movflags", "+faststart", repairedPath
                 )
 
                 val command = arrayOf(
-                    "-y",
-                    "-i", videoPath,
-                    "-i", audioFile.absolutePath,
-                    "-c:v", "copy",          // Copy video stream, không re-encode
-                    "-c:a", "aac",           // Encode audio thành AAC
-                    "-map", "0:v:0",         // Lấy video từ file đầu tiên
-                    "-map", "1:a:0",         // Lấy audio từ file thứ hai
-                    "-shortest",             // Kết thúc khi stream ngắn hơn kết thúc (video)
-                    outputFile.absolutePath
+                    "-y", "-i", videoPath, "-i", audioFile.absolutePath,
+                    "-c:v", "copy", "-c:a", "aac", "-map", "0:v:0", "-map", "1:a:0",
+                    "-shortest", outputFile.absolutePath
                 )
 
-                // Sử dụng executeAsync với mảng trực tiếp
-                FFmpegKit.executeAsync(command.joinToString(" "),
-                    { session ->
-                        val returnCode = session.returnCode
-                        val state = session.state
-                        val failStackTrace = session.failStackTrace
-                        val duration = session.duration
+                suspendCancellableCoroutine<String> { cont ->
+                    val session = FFmpegKit.executeAsync(
+                        command.joinToString(" "),
+                        { s ->
+                            val returnCode = s.returnCode
+                            val state = s.state
+                            val failStackTrace = s.failStackTrace
+                            val duration = s.duration
 
-                        Log.d(TAG, "Session returnCode: $returnCode")
-                        Log.d(TAG, "Session state: $state")
-                        Log.d(TAG, "Session duration: $duration")
+                            Log.d(TAG, "Session returnCode: $returnCode")
+                            Log.d(TAG, "Session state: $state")
+                            Log.d(TAG, "Session duration: $duration")
 
-                        if (ReturnCode.isSuccess(returnCode)) {
-                            Log.d(TAG, "✅ Merge successful")
-                            if (outputFile.exists() && outputFile.length() > 0) {
-                                val fileSizeMB = outputFile.length() / (1024 * 1024)
-                                Log.d(TAG, "Output file created: ${outputFile.absolutePath}")
-                                Log.d(TAG, "File size: ${fileSizeMB} MB")
+                            if (ReturnCode.isSuccess(returnCode)) {
+                                Log.d(TAG, "✅ Merge successful")
+                                if (outputFile.exists() && outputFile.length() > 0) {
+                                    val fileSizeMB = outputFile.length() / (1024 * 1024)
+                                    Log.d(TAG, "Output file created: ${outputFile.absolutePath}")
+                                    Log.d(TAG, "File size: $fileSizeMB MB")
+
+                                    val totalDuration = System.currentTimeMillis() - timeStart
+                                    val totalSeconds = totalDuration / 1000
+                                    val minutes = totalSeconds / 60
+                                    val seconds = totalSeconds % 60
+                                    Log.d(TAG, String.format("%02d:%02d", minutes, seconds))
+
+                                    cont.resume(outputFile.absolutePath, onCancellation = {})
+                                } else {
+                                    cont.resumeWithException(RuntimeException("Output file not created or empty"))
+                                }
                             } else {
-                                Log.e(TAG, "❌ Output file not created or empty")
+                                val output = s.output ?: "No output"
+                                val error = s.failStackTrace ?: output
+                                Log.e(TAG, "❌ FFmpeg error: $error")
+                                s.logs?.forEach { log -> Log.e(TAG, "FFmpeg log: ${log.message}") }
+                                cont.resumeWithException(RuntimeException(error))
                             }
-                        } else {
-                            val output = session.output ?: "No output"
-                            val error = session.failStackTrace ?: output
-                            Log.e(TAG, "❌ FFmpeg error: $error")
-
-                            // In ra cụ thể từng dòng log
-                            session.logs?.forEach { log ->
-                                Log.e(TAG, "FFmpeg log: ${log.message}")
-                            }
+                        },
+                        { log ->
+                            Log.d(TAG, "FFmpeg log: ${log.message}")
+                            parseProgressFromLog(log.message)
+                        },
+                        { statistics: Statistics ->
+                            // Optional: Calculate progress (e.g., if you know total duration)
+                            //val progress = (statistics.time.toFloat() / totalDurationInMs) * 100 // Example
+                            //Log.d(TAG, "Progress: $progress%")
+                            // Update UI or channel if needed
                         }
-                    },
-                    { log ->
-                        // Log callback
-                        Log.d(TAG, "FFmpeg log: ${log.message}")
-                        parseProgressFromLog(log.message)
-                    },
-                    null
-                )
+                    )
 
-
-                val duration = System.currentTimeMillis() - timeStart
-                val totalSeconds = duration / 1000
-                val minutes = totalSeconds / 60
-                val seconds = totalSeconds % 60
-                String.format("%02d:%02d", minutes, seconds)
+                    cont.invokeOnCancellation { session.cancel() }
+                }
             }
-            _exportChanner.send(result)
+            _exportChanner.send(result) // Now sends after FFmpeg completes
         }
     }
 

@@ -45,7 +45,7 @@ android {
 
 dependencies {
     implementation(files("libs/libpag_4.5.12_android_armeabi_armv7a_arm64v8a.aar"))
-    implementation(files("libs/ffmpeg-kit-release.aar"))
+    implementation(files("libs/ffmpeg-kit.aar"))
     implementation("com.arthenica:smart-exception-java:0.2.1")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
@@ -69,4 +69,8 @@ dependencies {
     ksp(libs.glide.complier)
 
     implementation(libs.android.work)
+
+    implementation("androidx.media3:media3-exoplayer:1.7.1")
+    implementation("androidx.media3:media3-exoplayer-dash:1.7.1")
+    implementation("androidx.media3:media3-ui:1.7.1")
 }

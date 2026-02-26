@@ -1,6 +1,7 @@
 package com.android.pagexample.demo
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
@@ -18,15 +19,21 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
+import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import com.android.pagexample.R
 import com.android.pagexample.databinding.ActivityDemoBinding
 import com.bumptech.glide.Glide
 import com.bumptech.glide.request.target.CustomTarget
 import com.bumptech.glide.request.transition.Transition
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.libpag.PAGComposition
 import org.libpag.PAGFile
@@ -71,7 +78,7 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
     }
 
     private fun initPAGView() {
-        pagFile = PAGFile.Load(assets, "slides 3.2.pag")
+        pagFile = PAGFile.Load(assets, "detail/video/capcut 2.pag")
         pagFile?.let { pagFile ->
             val pagComposition = PAGComposition.Make(pagFile.width(), pagFile.height())
             pagFile.setTimeStretchMode(PAGTimeStretchMode.None)
@@ -79,14 +86,17 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
             binding?.pagView?.composition = pagComposition
             binding?.pagView?.setRepeatCount(0)
             binding?.pagView?.play()
-
             val data = mutableListOf<ImageModel>()
-            for (i in 0..pagFile.numImages()) {
-                data.add(ImageModel(Uri.EMPTY, "Image $i"))
+            val apiDocs = readAssetToListTrim(this, "detail/text/Capcut Film 2.txt")
+            for (i in pagFile.numImages() - 1 downTo 0 ) {
+                val id = "img_$i"
+                if (apiDocs.contains(id)) {
+                    data.add(ImageModel(Uri.EMPTY, id, i))
+                }
             }
             imageAdapter.submitList(data)
 
-            Log.d(TAG, "audioStartTime: ${pagFile.audioStartTime()}")
+
             Log.d(TAG, "audioBytes: ${pagFile.audioBytes()}")
             Log.d(TAG, "audioMarkers: ${pagFile.audioMarkers()}")
         }
@@ -154,7 +164,7 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                 }
             }
         }
-        imageAdapter.onDoneClickListener = { item, position ->
+        imageAdapter.onDoneClickListener = { item ->
             if (!(pagFile == null || binding?.pagView == null || pagFile!!.numImages() <= 0)) {
                 Glide.with(this)
                     .asBitmap()
@@ -166,7 +176,7 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                             transition: Transition<in Bitmap>?
                         ) {
                             Log.d(TAG, "onResourceReady: $resource")
-                            pagFile?.replaceImage(position, PAGImage.FromBitmap(resource))
+                            pagFile?.replaceImage(item.position, PAGImage.FromBitmap(resource))
                             // resource chính là Bitmap
                         }
 
@@ -185,7 +195,23 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                 launch {
                     viewModel.exportChannel.collect { result ->
                         Log.d(TAG, "exportChannel: $result")
-                        Toast.makeText(this@DemoActivity, result, Toast.LENGTH_LONG).show()
+                        val file = File(result)
+                        if (!file.exists()) {
+                            Log.e("Player", "File không tồn tại: ${file.absolutePath}")
+                            return@collect
+                        }
+                        mediaPlayer.pause()
+                        // Khởi tạo player
+                        val player = ExoPlayer.Builder(this@DemoActivity).build()
+                        binding?.playerView?.isVisible = true
+                        binding?.playerView?.player = player
+
+                        // Tạo MediaItem từ URI của file
+                        val mediaItem = MediaItem.fromUri(File(result).toURI().toString())
+                        player.setMediaItem(mediaItem)
+
+                        player.prepare()
+                        player.playWhenReady = true
                     }
                 }
             }
@@ -216,6 +242,13 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
         binding?.tvAudio?.text = uri.toString()
         this.audioUri = uri
     }
+
+    fun readAssetToListTrim(context: Context, fileName: String): List<String> {
+        return context.assets.open(fileName).bufferedReader().useLines { lines ->
+            lines.map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        }
+    }
+
 
     companion object {
         const val TAG = "DemoActivity"

@@ -3,6 +3,7 @@ package com.android.pagexample.demo
 import android.net.Uri
 import android.view.LayoutInflater
 import android.view.ViewGroup
+import androidx.core.view.isGone
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
@@ -12,7 +13,7 @@ import com.bumptech.glide.Glide
 class ImageAdapter: ListAdapter<ImageModel, ImageAdapter.ViewHolder>(diffCallback) {
 
     var onItemClickListener: ((ImageModel, Int) -> Unit)? = null
-    var onDoneClickListener: ((ImageModel, Int) -> Unit)? = null
+    var onDoneClickListener: ((ImageModel) -> Unit)? = null
 
     fun updateItem(thumbUri: Uri, position: Int) {
         currentList.getOrNull(position)?.let { item ->
@@ -50,7 +51,7 @@ class ImageAdapter: ListAdapter<ImageModel, ImageAdapter.ViewHolder>(diffCallbac
                 onItemClickListener?.invoke(item, position)
             }
             binding.btnDone.setOnClickListener {
-                onDoneClickListener?.invoke(item, position)
+                onDoneClickListener?.invoke(item)
             }
         }
     }
