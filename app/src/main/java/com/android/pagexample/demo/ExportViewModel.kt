@@ -56,6 +56,55 @@ class ExportViewModel @Inject constructor(
     private var mTrackIndex = 0
     private var mMuxerStarted = false
 
+    fun exportGif(pagFile: PAGFile, audioUri: Uri) {
+        viewModelScope.launch {
+            val timeStart = System.currentTimeMillis()
+            val result = withContext(Dispatchers.IO) {
+                // 1. Prepare MP4 first
+                val videoPath = prepareEncoder(pagFile)
+                val totalFrames = (pagFile.duration() * pagFile.frameRate() / 1000000).toInt()
+                for (i in 0..<totalFrames) {
+                    drainEncoder(false)
+                    generateSurfaceFrame(pagFile, i)
+                }
+                drainEncoder(true)
+                releaseEncoder()
+
+                val gifFile = File(context.filesDir, "result.gif").also { it.createNewFile() }
+                val palettePath = File(context.cacheDir, "palette.png").absolutePath
+
+                // 2. High Quality GIF conversion using FFmpeg
+                // Step A: Generate Palette
+                val paletteCommand = "-y -i $videoPath -vf \"fps=15,scale=w='if(gt(iw,ih),480,-1)':h='if(gt(iw,ih),-1,480)':flags=lanczos,palettegen\" $palettePath"
+                
+                // Step B: Use Palette for GIF
+                val gifCommand = "-y -i $videoPath -i $palettePath -filter_complex \"fps=15,scale=w='if(gt(iw,ih),480,-1)':h='if(gt(iw,ih),-1,480)':flags=lanczos[x];[x][1:v]paletteuse\" ${gifFile.absolutePath}"
+
+                val paletteSession = FFmpegKit.execute(paletteCommand)
+                if (!ReturnCode.isSuccess(paletteSession.returnCode)) {
+                    throw RuntimeException("Palette generation failed")
+                }
+
+                suspendCancellableCoroutine<String> { cont ->
+                    val session = FFmpegKit.executeAsync(
+                        gifCommand,
+                        { s ->
+                            if (ReturnCode.isSuccess(s.returnCode)) {
+                                cont.resume(gifFile.absolutePath, onCancellation = {})
+                            } else {
+                                cont.resumeWithException(RuntimeException("FFmpeg GIF export failed"))
+                            }
+                        },
+                        { log -> Log.d(TAG, "GIF FFmpeg log: ${log.message}") },
+                        { statistics -> }
+                    )
+                    cont.invokeOnCancellation { session.cancel() }
+                }
+            }
+            _exportChanner.send(result)
+        }
+    }
+
     fun exportMp4(pagFile: PAGFile, audioUri: Uri) {
         viewModelScope.launch {
             val timeStart = System.currentTimeMillis()

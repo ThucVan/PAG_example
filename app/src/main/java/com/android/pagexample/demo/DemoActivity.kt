@@ -1,10 +1,9 @@
 package com.android.pagexample.demo
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.drawable.Drawable
 import android.media.AudioManager
 import android.media.MediaCodec
 import android.media.MediaMuxer
@@ -13,9 +12,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
-import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -40,6 +39,24 @@ import org.libpag.PAGFile
 import org.libpag.PAGImage
 import org.libpag.PAGPlayer
 import org.libpag.PAGTimeStretchMode
+import org.libpag.PAGTextLayer
+import org.libpag.PAGImageLayer
+import org.libpag.PAGView
+import android.view.ScaleGestureDetector
+import android.view.View
+import android.view.LayoutInflater
+import android.widget.EditText
+import android.app.AlertDialog
+import android.text.Editable
+import android.text.TextWatcher
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.Drawable
+import androidx.activity.result.contract.ActivityResultContracts
+import android.widget.Toast
+import android.widget.SeekBar
+import android.widget.Spinner
+import android.widget.ArrayAdapter
 import java.io.File
 
 @AndroidEntryPoint
@@ -50,12 +67,23 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
     private val viewModel by viewModels<ExportViewModel>()
 
     private val imageAdapter = ImageAdapter()
+    private val loadedTemplates = mutableListOf<PAGFile>()
     private var image: ImageModel? = null
     private var pagFile: PAGFile? = null
     private var audioUri = Uri.EMPTY
     private var position = -1
 
     private val mediaPlayer = MediaPlayer()
+
+    private val pickImageLauncher =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            uri?.let { addImageLayer(it) }
+        }
+
+    private val pickGifLauncher =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            uri?.let { addGifLayer(it) }
+        }
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -64,6 +92,17 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
 
         }
     }
+
+    private var selectedLayer: org.libpag.PAGLayer? = null
+    private val inverseViewMatrix = android.graphics.Matrix()
+    private val currentLayerMatrix = android.graphics.Matrix()
+    private val touchPoints = FloatArray(2)
+    private var lastX = 0f
+    private var lastY = 0f
+    private var pivotX = 0f
+    private var pivotY = 0f
+    private var isZooming = false
+    private lateinit var scaleGestureDetector: ScaleGestureDetector
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -78,23 +117,21 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
     }
 
     private fun initPAGView() {
-        pagFile = PAGFile.Load(assets, "detail/video/capcut 2.pag")
+        pagFile = PAGFile.Load(assets, "10.pag") // Root background
         pagFile?.let { pagFile ->
-            val pagComposition = PAGComposition.Make(pagFile.width(), pagFile.height())
             pagFile.setTimeStretchMode(PAGTimeStretchMode.None)
-            pagComposition.addLayer(pagFile)
-            binding?.pagView?.composition = pagComposition
+            binding?.pagView?.composition = pagFile
             binding?.pagView?.setRepeatCount(0)
             binding?.pagView?.play()
-            val data = mutableListOf<ImageModel>()
-            val apiDocs = readAssetToListTrim(this, "detail/text/Capcut Film 2.txt")
-            for (i in pagFile.numImages() - 1 downTo 0 ) {
-                val id = "img_$i"
-                if (apiDocs.contains(id)) {
-                    data.add(ImageModel(Uri.EMPTY, id, i))
-                }
-            }
-            imageAdapter.submitList(data)
+//            val data = mutableListOf<ImageModel>()
+//            val apiDocs = readAssetToListTrim(this, "detail/text/Capcut Film 2.txt")
+//            for (i in pagFile.numImages() - 1 downTo 0 ) {
+//                val id = "img_$i"
+//                if (apiDocs.contains(id)) {
+//                    data.add(ImageModel(Uri.EMPTY, id, i))
+//                }
+//            }
+//            imageAdapter.submitList(data)
 
 
             Log.d(TAG, "audioBytes: ${pagFile.audioBytes()}")
@@ -112,10 +149,375 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
         )
     }
 
+    private fun logLayerTree(layer: org.libpag.PAGLayer, depth: Int) {
+        val indent = "  ".repeat(depth)
+        Log.d(
+            TAG,
+            "${indent}Layer: ${layer.layerName()}, Type: ${layer.layerType()}, Class: ${layer::class.java.simpleName}"
+        )
+        if (layer is org.libpag.PAGComposition) {
+            for (i in 0 until layer.numChildren()) {
+                logLayerTree(layer.getLayerAt(i), depth + 1)
+            }
+        }
+    }
+
+    private fun findTextLayer(layer: org.libpag.PAGLayer): org.libpag.PAGTextLayer? {
+        if (layer is org.libpag.PAGTextLayer) return layer
+        if (layer is org.libpag.PAGComposition) {
+            for (i in 0 until layer.numChildren()) {
+                val found = findTextLayer(layer.getLayerAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
     private fun initListener() {
         onClickBtnExport()
+        onClickBtnExportGif()
         onClickBtnImportAudio()
         onClickItemFrame()
+        initPAGViewClick()
+        initToolbarListeners()
+    }
+
+    private fun showEditDialog(layer: PAGTextLayer, pagView: PAGView) {
+        val dialogView =
+            android.view.LayoutInflater.from(this).inflate(R.layout.dialog_edit_text_custom, null)
+        val etContent = dialogView.findViewById<EditText>(R.id.et_content)
+        val sbSize = dialogView.findViewById<android.widget.SeekBar>(R.id.sb_size)
+        val spinnerFont = dialogView.findViewById<android.widget.Spinner>(R.id.spinner_font)
+
+        etContent.setText(layer.text())
+        sbSize.progress = layer.fontSize().toInt()
+
+        val fonts = arrayOf("Default", "Sans-Serif", "Serif", "Monospace")
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, fonts)
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinnerFont.adapter = adapter
+
+        val colors = intArrayOf(
+            Color.WHITE,
+            Color.BLACK,
+            Color.RED,
+            Color.BLUE,
+            Color.GREEN,
+            Color.YELLOW
+        )
+        var selectedColor = layer.fillColor()
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Customize Text")
+            .setView(dialogView)
+            .setPositiveButton("Apply") { _, _ ->
+                layer.setText(etContent.text.toString())
+                layer.setFontSize(sbSize.progress.toFloat())
+                layer.setFillColor(selectedColor)
+
+                val fontName = spinnerFont.selectedItem.toString()
+                if (fontName != "Default") {
+                    layer.setFont(org.libpag.PAGFont(fontName.lowercase(), ""))
+                }
+
+                pagView.flush()
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+
+        // Setup color buttons (if present in XML)
+        dialogView.findViewById<android.view.View>(R.id.color_red)
+            ?.setOnClickListener { selectedColor = android.graphics.Color.RED }
+        dialogView.findViewById<android.view.View>(R.id.color_blue)
+            ?.setOnClickListener { selectedColor = android.graphics.Color.BLUE }
+        dialogView.findViewById<android.view.View>(R.id.color_white)
+            ?.setOnClickListener { selectedColor = android.graphics.Color.WHITE }
+
+        dialog.show()
+    }
+
+    private fun initToolbarListeners() {
+        binding?.btnAddText?.setOnClickListener { addTextLayer() }
+        binding?.btnAddSticker?.setOnClickListener { addStickerLayer() }
+        binding?.btnAddImage?.setOnClickListener { pickImageLauncher.launch("image/*") }
+        binding?.btnAddGif?.setOnClickListener { pickGifLauncher.launch("image/gif") }
+    }
+
+    private fun addTextLayer() {
+        val pagView = binding?.pagView ?: return
+        val composition = pagView.composition as? PAGComposition ?: return
+
+        val textTemplate = PAGFile.Load(assets, "replacement.pag")
+        if (textTemplate != null) {
+            Log.d(TAG, "Debugging replacement.pag layer tree:")
+            logLayerTree(textTemplate, 0)
+
+            val tl = findTextLayer(textTemplate)
+            if (tl != null) {
+                // Detach from template hierarchy
+                tl.parent()?.removeLayer(tl)
+
+                // Add to root composition directly
+                composition.addLayer(tl)
+
+                // Center it using its actual bounds
+                val bounds = tl.getBounds()
+                tl.setMatrix(android.graphics.Matrix().apply {
+                    postTranslate(
+                        composition.width() / 2f - bounds.width() / 2f,
+                        composition.height() / 2f - bounds.height() / 2f
+                    )
+                })
+
+                // Refresh view
+                pagView.composition = composition
+                pagView.flush()
+
+                // Keep template reference alive for resources
+                loadedTemplates.add(textTemplate)
+
+                // Open edit dialog immediately for native feel
+                showEditDialog(tl, pagView)
+            } else {
+                Toast.makeText(this, "Could not find a text layer in template", Toast.LENGTH_SHORT)
+                    .show()
+            }
+        }
+    }
+
+    private fun addGifLayer(uri: Uri) {
+        val pagView = binding?.pagView ?: return
+        val composition = pagView.composition as? PAGComposition ?: return
+
+        try {
+            val inputStream = contentResolver.openInputStream(uri)
+            val movie = android.graphics.Movie.decodeStream(inputStream)
+            if (movie == null || movie.duration() == 0) {
+                // Fallback to static if Movie fails
+                addImageLayer(uri)
+                return
+            }
+
+            val imageLayer = PAGImageLayer.Make(movie.width(), movie.height(), 10000000)
+            imageLayer.setMatrix(android.graphics.Matrix().apply { postTranslate(100f, 100f) })
+            composition.addLayer(imageLayer)
+
+            val bitmap = Bitmap.createBitmap(movie.width(), movie.height(), Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bitmap)
+            val handler = Handler(Looper.getMainLooper())
+
+            val runnable = object : Runnable {
+                var startTime: Long = -1
+                override fun run() {
+                    if (startTime == -1L) startTime = System.currentTimeMillis()
+                    val relTime =
+                        ((System.currentTimeMillis() - startTime) % movie.duration()).toInt()
+                    movie.setTime(relTime)
+                    bitmap.eraseColor(android.graphics.Color.TRANSPARENT)
+                    movie.draw(canvas, 0f, 0f)
+
+                    val pagImage = PAGImage.FromBitmap(bitmap)
+                    imageLayer.replaceImage(pagImage)
+                    pagImage.release() // Cleanup
+
+                    pagView.flush()
+
+                    handler.postDelayed(this, 40) // ~25fps
+                }
+            }
+            handler.post(runnable)
+            // Force scene graph update
+            pagView.composition = composition
+            Toast.makeText(this, "Animated GIF Added", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error adding GIF: ${e.message}")
+            addImageLayer(uri)
+        }
+    }
+
+    private fun getRealPathFromURI(contentUri: Uri): String? {
+        val cursor = contentResolver.query(contentUri, null, null, null, null)
+        return if (cursor == null) {
+            contentUri.path
+        } else {
+            cursor.moveToFirst()
+            val idx = cursor.getColumnIndex(android.provider.MediaStore.Images.ImageColumns.DATA)
+            val path = if (idx != -1) cursor.getString(idx) else null
+            cursor.close()
+            path
+        }
+    }
+
+    private fun addStickerLayer() {
+        val pagView = binding?.pagView ?: return
+        val composition = pagView.composition ?: return
+
+        val stickerFile = PAGFile.Load(assets, "sticker.pag")
+        if (stickerFile != null) {
+            stickerFile.setTimeStretchMode(PAGTimeStretchMode.None)
+            composition.addLayer(stickerFile)
+            pagView.composition = composition
+            pagView.flush()
+            Toast.makeText(this, "Sticker Layer Added", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun addImageLayer(uri: Uri) {
+        val pagView = binding?.pagView ?: return
+        val composition = pagView.composition ?: return
+
+        Glide.with(this)
+            .asBitmap()
+            .load(uri)
+            .into(object : CustomTarget<Bitmap>() {
+                override fun onResourceReady(resource: Bitmap, transition: Transition<in Bitmap>?) {
+                    val pagImage = PAGImage.FromBitmap(resource)
+                    // Use the resource dimensions to prevent crash/distortion
+                    val imageLayer =
+                        PAGImageLayer.Make(resource.width, resource.height, 10000000) // 10s
+                    imageLayer.setImage(pagImage)
+                    imageLayer.setMatrix(
+                        android.graphics.Matrix().apply { postTranslate(100f, 100f) })
+
+                    composition.addLayer(imageLayer)
+                    pagView.composition = composition
+                    pagView.flush()
+                    Toast.makeText(this@DemoActivity, "Image Layer Added", Toast.LENGTH_SHORT)
+                        .show()
+                }
+
+                override fun onLoadCleared(placeholder: Drawable?) {}
+            })
+    }
+
+    private fun onClickBtnExportGif() {
+        binding?.btnExportGif?.setOnClickListener {
+            pagFile?.let { pagFile ->
+                viewModel.exportGif(pagFile, audioUri)
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun initPAGViewClick() {
+        scaleGestureDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val layer = selectedLayer ?: return false
+                    val pagView = binding?.pagView ?: return false
+
+                    val scaleFactor = detector.scaleFactor
+                    currentLayerMatrix.preScale(scaleFactor, scaleFactor, pivotX, pivotY)
+                    layer.setMatrix(currentLayerMatrix)
+                    pagView.flush()
+                    return true
+                }
+            })
+
+        binding?.pagView?.setOnTouchListener { v, event ->
+            val pagView = binding?.pagView ?: return@setOnTouchListener false
+
+            scaleGestureDetector.onTouchEvent(event)
+
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    val layers = pagView.getLayersUnderPoint(event.x, event.y)
+                    selectedLayer = null
+                    isZooming = false
+
+                    if (!layers.isNullOrEmpty()) {
+                        for (layer in layers) {
+                            Log.d(
+                                TAG,
+                                "Checking layer: ${layer.layerName()} type: ${layer.javaClass.simpleName}"
+                            )
+
+                            // If it's a Text Layer, allow editing
+                            if (layer is PAGTextLayer) {
+                                showEditDialog(layer, pagView)
+                                return@setOnTouchListener true
+                            }
+
+                            // If it's an Image Layer or a PAGFile (sticker) or has a specific identifier, allow move/zoom
+                            if (layer is PAGImageLayer || layer is PAGFile || layer.layerName()
+                                    .contains("removebg-preview.png") || layer.layerName()
+                                    .startsWith("img_")
+                            ) {
+                                selectedLayer = layer
+                                Log.d(TAG, "Selected layer for manipulation: ${layer.layerName()}")
+
+                                v.parent.requestDisallowInterceptTouchEvent(true)
+
+                                val viewMatrix = pagView.matrix
+                                viewMatrix.invert(inverseViewMatrix)
+
+                                touchPoints[0] = event.x
+                                touchPoints[1] = event.y
+                                inverseViewMatrix.mapPoints(touchPoints)
+                                lastX = touchPoints[0]
+                                lastY = touchPoints[1]
+
+                                val bounds = layer.getBounds()
+                                pivotX = bounds.centerX()
+                                pivotY = bounds.centerY()
+
+                                currentLayerMatrix.set(layer.matrix())
+                                break
+                            }
+                        }
+                    }
+                }
+
+                android.view.MotionEvent.ACTION_POINTER_DOWN -> {
+                    isZooming = true
+                }
+
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    selectedLayer?.let { layer ->
+                        v.parent.requestDisallowInterceptTouchEvent(true)
+
+                        touchPoints[0] = event.x
+                        touchPoints[1] = event.y
+                        inverseViewMatrix.mapPoints(touchPoints)
+                        val mappedX = touchPoints[0]
+                        val mappedY = touchPoints[1]
+
+                        // Translation ONLY if one finger and NOT zooming
+                        if (event.pointerCount == 1 && !isZooming && !scaleGestureDetector.isInProgress) {
+                            val dx = mappedX - lastX
+                            val dy = mappedY - lastY
+                            currentLayerMatrix.postTranslate(dx, dy)
+                            layer.setMatrix(currentLayerMatrix)
+                            pagView.flush()
+                        }
+
+                        lastX = mappedX
+                        lastY = mappedY
+                    }
+                }
+
+                android.view.MotionEvent.ACTION_POINTER_UP -> {
+                    // Update lastX/lastY for the remaining pointer to prevent jumping
+                    val upIndex = event.actionIndex
+                    val keepIndex = if (upIndex == 0) 1 else 0
+                    if (event.pointerCount > 1) {
+                        touchPoints[0] = event.getX(keepIndex)
+                        touchPoints[1] = event.getY(keepIndex)
+                        inverseViewMatrix.mapPoints(touchPoints)
+                        lastX = touchPoints[0]
+                        lastY = touchPoints[1]
+                    }
+                }
+
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    v.parent.requestDisallowInterceptTouchEvent(false)
+                    selectedLayer = null
+                    isZooming = false
+                }
+            }
+            true
+        }
     }
 
     private fun onClickBtnExport() {
@@ -129,13 +531,21 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
     private fun onClickBtnImportAudio() {
         binding?.btnImportAudio?.setOnClickListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                if (ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.READ_MEDIA_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
                     AudioBottomSheet().show(supportFragmentManager, "AudioBottomSheet")
                 } else {
                     requestPermissionLauncher.launch(Manifest.permission.READ_MEDIA_AUDIO)
                 }
             } else {
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
+                if (ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.READ_EXTERNAL_STORAGE
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
                     AudioBottomSheet().show(supportFragmentManager, "AudioBottomSheet")
                 } else {
                     requestPermissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
@@ -147,7 +557,11 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
     private fun onClickItemFrame() {
         imageAdapter.onItemClickListener = { item, position ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED) {
+                if (ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.READ_MEDIA_IMAGES
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
                     this.image = item
                     this.position = position
                     ImageBottomSheet().show(supportFragmentManager, "ImageBottomSheet")
@@ -155,7 +569,11 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                     requestPermissionLauncher.launch(Manifest.permission.READ_MEDIA_IMAGES)
                 }
             } else {
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
+                if (ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.READ_EXTERNAL_STORAGE
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
                     this.image = item
                     this.position = position
                     ImageBottomSheet().show(supportFragmentManager, "ImageBottomSheet")
