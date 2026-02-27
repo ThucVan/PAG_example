@@ -51,12 +51,14 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.drawable.Drawable
 import androidx.activity.result.contract.ActivityResultContracts
 import android.widget.Toast
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.ArrayAdapter
+import android.view.Choreographer
 import java.io.File
 
 @AndroidEntryPoint
@@ -107,6 +109,62 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
     data class TextOptions(var text: String, var textSize: Float, var color: Int, var fontName: String = "Default", val id: String = "text_params_${System.currentTimeMillis()}")
     private val textOptionsMap = HashMap<org.libpag.PAGLayer, TextOptions>()
 
+    private inner class GifAnimation(
+        val movie: android.graphics.Movie,
+        val bitmap: Bitmap,
+        val canvas: android.graphics.Canvas,
+        val layer: PAGImageLayer,
+        var startTime: Long = -1,
+        var lastRelTime: Int = -1
+    )
+    private val gifAnimations = mutableListOf<GifAnimation>()
+    private var isAnimating = false
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (gifAnimations.isEmpty()) {
+                isAnimating = false
+                return
+            }
+
+            val currentTime = System.currentTimeMillis()
+            var needsFlush = false
+            
+            var i = 0
+            while (i < gifAnimations.size) {
+                val anim = gifAnimations[i]
+                if (anim.layer.parent() == null) {
+                    gifAnimations.removeAt(i)
+                    continue
+                }
+
+                if (anim.startTime == -1L) anim.startTime = currentTime
+                val relTime = ((currentTime - anim.startTime) % anim.movie.duration()).toInt()
+
+                if (relTime != anim.lastRelTime) {
+                    anim.movie.setTime(relTime)
+                    anim.bitmap.eraseColor(android.graphics.Color.TRANSPARENT)
+                    anim.movie.draw(anim.canvas, 0f, 0f)
+
+                    val pagImage = PAGImage.FromBitmap(anim.bitmap)
+                    anim.layer.replaceImage(pagImage)
+                    pagImage.release()
+
+                    anim.lastRelTime = relTime
+                    needsFlush = true
+                }
+                i++
+            }
+
+            if (needsFlush) {
+                binding?.pagView?.flush()
+            }
+
+            if (isAnimating) {
+                Choreographer.getInstance().postFrameCallback(this)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -120,7 +178,7 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
     }
 
     private fun initPAGView() {
-        pagFile = PAGFile.Load(assets, "10.pag") // Root background
+        pagFile = PAGFile.Load(assets, "test.pag") // Root background
         pagFile?.let { pagFile ->
             pagFile.setTimeStretchMode(PAGTimeStretchMode.None)
             binding?.pagView?.composition = pagFile
@@ -183,6 +241,73 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
         onClickItemFrame()
         initPAGViewClick()
         initToolbarListeners()
+        initSelectionOverlay()
+    }
+
+    private fun initSelectionOverlay() {
+        binding?.selectionOverlay?.onDeleteClickListener = {
+            selectedLayer?.let { layer ->
+                val composition = (binding?.pagView?.composition as? PAGComposition)
+                composition?.removeLayer(layer)
+                
+                // Also remove from GIF registry if it's a GIF
+                val i = gifAnimations.indexOfFirst { it.layer == layer }
+                if (i != -1) gifAnimations.removeAt(i)
+                
+                selectedLayer = null
+                binding?.selectionOverlay?.updateSelection(null, android.graphics.Matrix())
+                binding?.pagView?.flush()
+            }
+        }
+        binding?.selectionOverlay?.onEditClickListener = {
+            selectedLayer?.let { layer ->
+                if (layer is PAGTextLayer) {
+                    showEditDialog(layer, binding?.pagView!!)
+                } else {
+                    // Check simulated text
+                    var matchedOptions: TextOptions? = null
+                    var matchedLayer: org.libpag.PAGLayer? = null
+                    for (key in textOptionsMap.keys) {
+                        if (key == layer || key.equals(layer)) {
+                            matchedOptions = textOptionsMap[key]
+                            matchedLayer = key
+                            break
+                        }
+                    }
+                    if (matchedOptions != null && matchedLayer is PAGImageLayer) {
+                        showEditDialogForBitmapText(matchedLayer, matchedOptions, binding?.pagView!!)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isLayerEditable(layer: org.libpag.PAGLayer?): Boolean {
+        if (layer == null) return false
+        if (layer is PAGTextLayer) return true
+        if (layer.layerName()?.contains("text_") == true) return true
+        
+        // Check textOptionsMap for simulated bitmap text
+        for (txtLayer in textOptionsMap.keys) {
+            if (txtLayer == layer || txtLayer.equals(layer)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isLayerSelectable(layer: org.libpag.PAGLayer?): Boolean {
+        if (layer == null) return false
+        val name = layer.layerName() ?: ""
+        if (name.contains("img_") || name.contains("text_")) return true
+        
+        // Check simulated text
+        for (txtLayer in textOptionsMap.keys) {
+            if (txtLayer == layer || txtLayer.equals(layer)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun showEditDialog(layer: PAGTextLayer, pagView: PAGView) {
@@ -386,31 +511,17 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
 
             val bitmap = Bitmap.createBitmap(movie.width(), movie.height(), Bitmap.Config.ARGB_8888)
             val canvas = android.graphics.Canvas(bitmap)
-            val handler = Handler(Looper.getMainLooper())
-
-            val runnable = object : Runnable {
-                var startTime: Long = -1
-                override fun run() {
-                    if (startTime == -1L) startTime = System.currentTimeMillis()
-                    val relTime =
-                        ((System.currentTimeMillis() - startTime) % movie.duration()).toInt()
-                    movie.setTime(relTime)
-                    bitmap.eraseColor(android.graphics.Color.TRANSPARENT)
-                    movie.draw(canvas, 0f, 0f)
-
-                    val pagImage = PAGImage.FromBitmap(bitmap)
-                    imageLayer.replaceImage(pagImage)
-                    pagImage.release() // Cleanup
-
-                    pagView.flush()
-
-                    handler.postDelayed(this, 40) // ~25fps
-                }
+            
+            gifAnimations.add(GifAnimation(movie, bitmap, canvas, imageLayer))
+            
+            if (!isAnimating) {
+                isAnimating = true
+                Choreographer.getInstance().postFrameCallback(frameCallback)
             }
-            handler.post(runnable)
+
             // Force scene graph update
             pagView.composition = composition
-            Toast.makeText(this, "Animated GIF Added", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Animated GIF Added (Optimized)", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Log.e(TAG, "Error adding GIF: ${e.message}")
             addImageLayer(uri)
@@ -434,7 +545,7 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
         val pagView = binding?.pagView ?: return
         val composition = pagView.composition ?: return
 
-        val stickerFile = PAGFile.Load(assets, "sticker.pag")
+        val stickerFile = PAGFile.Load(assets, "10.pag")
         if (stickerFile != null) {
             stickerFile.setTimeStretchMode(PAGTimeStretchMode.None)
             composition.addLayer(stickerFile)
@@ -492,6 +603,11 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                     val scaleFactor = detector.scaleFactor
                     currentLayerMatrix.preScale(scaleFactor, scaleFactor, pivotX, pivotY)
                     layer.setMatrix(currentLayerMatrix)
+                    
+                    val totalMatrix = pagView.matrix()
+                    totalMatrix.preConcat(layer.getTotalMatrix())
+                    binding?.selectionOverlay?.updateSelection(layer, totalMatrix, isLayerEditable(layer))
+                    
                     pagView.flush()
                     return true
                 }
@@ -508,6 +624,11 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
 
             when (event.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
+                    // Check if selection overlay handles the touch first (icon clicks)
+                    if (binding?.selectionOverlay?.onTouchEvent(event) == true) {
+                        return@setOnTouchListener true
+                    }
+
                     downX = event.x
                     downY = event.y
                     downTime = System.currentTimeMillis()
@@ -515,6 +636,7 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                     val layers = pagView.getLayersUnderPoint(event.x, event.y)
                     selectedLayer = null
                     isZooming = false
+                    binding?.selectionOverlay?.updateSelection(null, Matrix())
 
                     if (!layers.isNullOrEmpty()) {
                         for (layer in layers) {
@@ -523,13 +645,6 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                                 "Checking layer: ${layer.layerName()} type: ${layer.javaClass.simpleName}"
                             )
 
-                            // If it's a Text Layer, allow editing
-                            if (layer is PAGTextLayer) {
-                                showEditDialog(layer, pagView)
-                                return@setOnTouchListener true
-                            }
-                            
-                            // Check if it matches any of our known text layer options using equality
                             var isSimulatedText = false
                             for (txtLayer in textOptionsMap.keys) {
                                 if (txtLayer == layer || txtLayer.equals(layer)) {
@@ -538,11 +653,10 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                                 }
                             }
 
-                            // If it's an Image Layer or a PAGFile (sticker) or has a specific identifier, allow move/zoom
-                            // Our simulated text layers are PAGImageLayer
-                            if (layer is PAGImageLayer || layer is PAGFile || layer.layerName()
-                                    ?.contains("removebg-preview.png") == true || layer.layerName()
-                                    ?.startsWith("img_") == true || isSimulatedText
+                            // If it's an Image Layer, PAGFile, or Text Layer, allow move/zoom
+                            if (layer is PAGImageLayer || layer is PAGFile || layer is PAGTextLayer || layer.layerName()
+                                    ?.startsWith("img_") == true || layer.layerName()
+                                    ?.startsWith("text_") == true || isSimulatedText
                             ) {
                                 selectedLayer = layer
                                 Log.d(TAG, "Selected layer for manipulation: ${layer.layerName()}")
@@ -551,6 +665,10 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
 
                                 val viewMatrix = pagView.matrix
                                 viewMatrix.invert(inverseViewMatrix)
+
+                                // Optimized: PAGView provides the content matrix (View to Composition)
+                                // We use it to map touch points accurately
+                                pagView.matrix().invert(inverseViewMatrix)
 
                                 touchPoints[0] = event.x
                                 touchPoints[1] = event.y
@@ -563,6 +681,10 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                                 pivotY = bounds.centerY()
 
                                 currentLayerMatrix.set(layer.matrix())
+                                
+                                val totalMatrix = pagView.matrix()
+                                totalMatrix.preConcat(layer.getTotalMatrix())
+                                binding?.selectionOverlay?.updateSelection(layer, totalMatrix, isLayerEditable(layer))
                                 break
                             }
                         }
@@ -589,6 +711,11 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                             val dy = mappedY - lastY
                             currentLayerMatrix.postTranslate(dx, dy)
                             layer.setMatrix(currentLayerMatrix)
+                            
+                            val totalMatrix = pagView.matrix()
+                            totalMatrix.preConcat(layer.getTotalMatrix())
+                            binding?.selectionOverlay?.updateSelection(layer, totalMatrix, isLayerEditable(layer))
+                            
                             pagView.flush()
                         }
 
@@ -618,7 +745,15 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                         // Detected a simple tap instead of a long drag (allow more wiggle room for fat fingers)
                         if (upTime - downTime < 400 && Math.abs(deltaX) < 35 && Math.abs(deltaY) < 35) {
                             selectedLayer?.let { layer ->
-                                // Match the layer
+                                // If it's a native Text Layer
+                                if (layer is PAGTextLayer) {
+                                    showEditDialog(layer, pagView)
+                                    selectedLayer = null
+                                    v.parent.requestDisallowInterceptTouchEvent(false)
+                                    return@setOnTouchListener true
+                                }
+
+                                // Match the layer for simulated text (bitmap-based)
                                 var matchedOptions: TextOptions? = null
                                 var matchedLayer: org.libpag.PAGLayer? = null
                                 for (key in textOptionsMap.keys) {
@@ -632,6 +767,7 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                                 if (matchedOptions != null && matchedLayer is PAGImageLayer) {
                                     showEditDialogForBitmapText(matchedLayer, matchedOptions, pagView)
                                     selectedLayer = null
+                                    binding?.selectionOverlay?.updateSelection(null, android.graphics.Matrix())
                                     v.parent.requestDisallowInterceptTouchEvent(false)
                                     return@setOnTouchListener true
                                 }
@@ -640,7 +776,8 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                     }
 
                     v.parent.requestDisallowInterceptTouchEvent(false)
-                    selectedLayer = null
+                    // Don't clear selectedLayer here if we want the box to persist
+                    // selectedLayer = null 
                     isZooming = false
                 }
             }

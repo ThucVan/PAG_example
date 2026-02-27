@@ -16,13 +16,24 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent">
 
-            <org.libpag.PAGView
-                android:id="@+id/pag_view"
-                android:layout_width="0dp"
+            <FrameLayout
+                android:layout_width="match_parent"
                 android:layout_height="640dp"
                 app:layout_constraintEnd_toEndOf="parent"
                 app:layout_constraintStart_toStartOf="parent"
-                app:layout_constraintTop_toTopOf="parent" />
+                app:layout_constraintTop_toTopOf="parent">
+
+                <org.libpag.PAGView
+                    android:id="@+id/pag_view"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <com.android.pagexample.demo.SelectionOverlayView
+                    android:id="@+id/selection_overlay"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+            </FrameLayout>
 
             <androidx.media3.ui.PlayerView
                 android:id="@+id/playerView"
