@@ -104,6 +104,9 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
     private var isZooming = false
     private lateinit var scaleGestureDetector: ScaleGestureDetector
 
+    data class TextOptions(var text: String, var textSize: Float, var color: Int, var fontName: String = "Default", val id: String = "text_params_${System.currentTimeMillis()}")
+    private val textOptionsMap = HashMap<org.libpag.PAGLayer, TextOptions>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -247,42 +250,121 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
         val pagView = binding?.pagView ?: return
         val composition = pagView.composition as? PAGComposition ?: return
 
-        val textTemplate = PAGFile.Load(assets, "replacement.pag")
-        if (textTemplate != null) {
-            Log.d(TAG, "Debugging replacement.pag layer tree:")
-            logLayerTree(textTemplate, 0)
+        val defaultText = "Hello World"
+        val options = TextOptions(defaultText, 80f, Color.WHITE)
 
-            val tl = findTextLayer(textTemplate)
-            if (tl != null) {
-                // Detach from template hierarchy
-                tl.parent()?.removeLayer(tl)
+        val newLayer = createTextBitmapLayer(options, composition) ?: return
+        
+        // Center it
+        val bounds = newLayer.getBounds()
+        newLayer.setMatrix(android.graphics.Matrix().apply {
+            postTranslate(
+                composition.width() / 2f - bounds.width() / 2f,
+                composition.height() / 2f - bounds.height() / 2f
+            )
+        })
 
-                // Add to root composition directly
-                composition.addLayer(tl)
+        composition.addLayer(newLayer)
+        pagView.composition = composition
+        pagView.flush()
 
-                // Center it using its actual bounds
-                val bounds = tl.getBounds()
-                tl.setMatrix(android.graphics.Matrix().apply {
-                    postTranslate(
-                        composition.width() / 2f - bounds.width() / 2f,
-                        composition.height() / 2f - bounds.height() / 2f
-                    )
-                })
+        textOptionsMap[newLayer] = options
+        showEditDialogForBitmapText(newLayer, options, pagView)
+    }
 
-                // Refresh view
-                pagView.composition = composition
-                pagView.flush()
-
-                // Keep template reference alive for resources
-                loadedTemplates.add(textTemplate)
-
-                // Open edit dialog immediately for native feel
-                showEditDialog(tl, pagView)
-            } else {
-                Toast.makeText(this, "Could not find a text layer in template", Toast.LENGTH_SHORT)
-                    .show()
+    private fun createTextBitmapLayer(options: TextOptions, composition: org.libpag.PAGComposition): PAGImageLayer? {
+        val paint = android.graphics.Paint().apply {
+            color = options.color
+            textSize = options.textSize
+            isAntiAlias = true
+            style = android.graphics.Paint.Style.FILL
+            typeface = when (options.fontName) {
+                "Serif" -> android.graphics.Typeface.SERIF
+                "Monospace" -> android.graphics.Typeface.MONOSPACE
+                "Sans-Serif" -> android.graphics.Typeface.SANS_SERIF
+                else -> android.graphics.Typeface.DEFAULT
             }
         }
+
+        val textBounds = android.graphics.Rect()
+        paint.getTextBounds(options.text, 0, options.text.length, textBounds)
+        val padding = 20
+        var width = textBounds.width() + padding * 2
+        var height = textBounds.height() + padding * 2
+
+        if (width <= 0) width = 100
+        if (height <= 0) height = 100
+
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bitmap)
+        val fontMetrics = paint.fontMetrics
+        val textY = height / 2f - (fontMetrics.descent + fontMetrics.ascent) / 2f
+        
+        paint.textAlign = android.graphics.Paint.Align.CENTER
+        canvas.drawText(options.text, width / 2f, textY, paint)
+
+        val pagImage = PAGImage.FromBitmap(bitmap)
+        val duration = composition.duration().let { if(it > 0) it else 10000000 }
+        val imageLayer = PAGImageLayer.Make(width, height, duration)
+        imageLayer?.setImage(pagImage)
+        return imageLayer
+    }
+
+    private fun showEditDialogForBitmapText(layer: PAGImageLayer, options: TextOptions, pagView: PAGView) {
+        val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_edit_text_custom, null)
+        val etContent = dialogView.findViewById<EditText>(R.id.et_content)
+        val sbSize = dialogView.findViewById<SeekBar>(R.id.sb_size)
+        val spinnerFont = dialogView.findViewById<Spinner>(R.id.spinner_font)
+
+        etContent.setText(options.text)
+        sbSize.progress = options.textSize.toInt()
+
+        val fonts = arrayOf("Default", "Sans-Serif", "Serif", "Monospace")
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, fonts)
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinnerFont.adapter = adapter
+        spinnerFont.setSelection(fonts.indexOf(options.fontName).takeIf { it >= 0 } ?: 0)
+
+        var selectedColor = options.color
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Customize Text")
+            .setView(dialogView)
+            .setPositiveButton("Apply") { _, _ ->
+                val newOptions = options.copy(
+                    text = etContent.text.toString(),
+                    textSize = sbSize.progress.toFloat().let { if(it < 10f) 50f else it },
+                    color = selectedColor,
+                    fontName = spinnerFont.selectedItem.toString()
+                )
+
+                val composition = pagView.composition as? org.libpag.PAGComposition ?: return@setPositiveButton
+                val oldMatrix = layer.matrix()
+
+                val newLayer = createTextBitmapLayer(newOptions, composition)
+                if (newLayer != null) {
+                    composition.removeLayer(layer)
+                    newLayer.setMatrix(oldMatrix)
+                    composition.addLayer(newLayer)
+                    
+                    textOptionsMap.remove(layer)
+                    textOptionsMap[newLayer] = newOptions
+                    
+                    if (selectedLayer == layer) {
+                        selectedLayer = newLayer
+                    }
+                }
+                pagView.composition = composition
+                pagView.flush()
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+
+        dialogView.findViewById<View>(R.id.color_red)?.setOnClickListener { selectedColor = Color.RED }
+        dialogView.findViewById<View>(R.id.color_blue)?.setOnClickListener { selectedColor = Color.BLUE }
+        dialogView.findViewById<View>(R.id.color_white)?.setOnClickListener { selectedColor = Color.WHITE }
+
+        dialog.show()
     }
 
     private fun addGifLayer(uri: Uri) {
@@ -415,6 +497,10 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                 }
             })
 
+        var downX = 0f
+        var downY = 0f
+        var downTime = 0L
+
         binding?.pagView?.setOnTouchListener { v, event ->
             val pagView = binding?.pagView ?: return@setOnTouchListener false
 
@@ -422,6 +508,10 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
 
             when (event.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    downTime = System.currentTimeMillis()
+
                     val layers = pagView.getLayersUnderPoint(event.x, event.y)
                     selectedLayer = null
                     isZooming = false
@@ -438,11 +528,21 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                                 showEditDialog(layer, pagView)
                                 return@setOnTouchListener true
                             }
+                            
+                            // Check if it matches any of our known text layer options using equality
+                            var isSimulatedText = false
+                            for (txtLayer in textOptionsMap.keys) {
+                                if (txtLayer == layer || txtLayer.equals(layer)) {
+                                    isSimulatedText = true
+                                    break
+                                }
+                            }
 
                             // If it's an Image Layer or a PAGFile (sticker) or has a specific identifier, allow move/zoom
+                            // Our simulated text layers are PAGImageLayer
                             if (layer is PAGImageLayer || layer is PAGFile || layer.layerName()
-                                    .contains("removebg-preview.png") || layer.layerName()
-                                    .startsWith("img_")
+                                    ?.contains("removebg-preview.png") == true || layer.layerName()
+                                    ?.startsWith("img_") == true || isSimulatedText
                             ) {
                                 selectedLayer = layer
                                 Log.d(TAG, "Selected layer for manipulation: ${layer.layerName()}")
@@ -511,6 +611,34 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                 }
 
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (event.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                        val upTime = System.currentTimeMillis()
+                        val deltaX = event.x - downX
+                        val deltaY = event.y - downY
+                        // Detected a simple tap instead of a long drag (allow more wiggle room for fat fingers)
+                        if (upTime - downTime < 400 && Math.abs(deltaX) < 35 && Math.abs(deltaY) < 35) {
+                            selectedLayer?.let { layer ->
+                                // Match the layer
+                                var matchedOptions: TextOptions? = null
+                                var matchedLayer: org.libpag.PAGLayer? = null
+                                for (key in textOptionsMap.keys) {
+                                    if (key == layer || key.equals(layer)) {
+                                        matchedOptions = textOptionsMap[key]
+                                        matchedLayer = key
+                                        break
+                                    }
+                                }
+
+                                if (matchedOptions != null && matchedLayer is PAGImageLayer) {
+                                    showEditDialogForBitmapText(matchedLayer, matchedOptions, pagView)
+                                    selectedLayer = null
+                                    v.parent.requestDisallowInterceptTouchEvent(false)
+                                    return@setOnTouchListener true
+                                }
+                            }
+                        }
+                    }
+
                     v.parent.requestDisallowInterceptTouchEvent(false)
                     selectedLayer = null
                     isZooming = false
