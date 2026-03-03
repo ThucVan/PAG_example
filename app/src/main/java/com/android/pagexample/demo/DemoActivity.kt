@@ -87,6 +87,20 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
             uri?.let { addGifLayer(it) }
         }
 
+    private val pickImageReplacementLauncher =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            uri?.let { uri ->
+                layerToReplace?.let { layer ->
+                    replaceImageInLayer(uri, layer)
+                }
+            }
+        }
+
+    private val pickGlobalReplaceLauncher =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            uri?.let { globalReplaceImage(it) }
+        }
+
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { isGranted: Boolean ->
@@ -107,7 +121,9 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
     private lateinit var scaleGestureDetector: ScaleGestureDetector
 
     data class TextOptions(var text: String, var textSize: Float, var color: Int, var fontName: String = "Default", val id: String = "text_params_${System.currentTimeMillis()}")
-    private val textOptionsMap = HashMap<org.libpag.PAGLayer, TextOptions>()
+    private val userAddedLayers = ArrayList<org.libpag.PAGLayer>()
+    private val userAddedOptions = ArrayList<TextOptions?>()
+    private var layerToReplace: PAGImageLayer? = null
 
     private inner class GifAnimation(
         val movie: android.graphics.Movie,
@@ -178,12 +194,15 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
     }
 
     private fun initPAGView() {
-        pagFile = PAGFile.Load(assets, "test.pag") // Root background
+        pagFile = PAGFile.Load(assets, "test_1.pag") // Root background
         pagFile?.let { pagFile ->
             pagFile.setTimeStretchMode(PAGTimeStretchMode.None)
             binding?.pagView?.composition = pagFile
             binding?.pagView?.setRepeatCount(0)
             binding?.pagView?.play()
+            
+            userAddedLayers.clear()
+            userAddedOptions.clear()
 //            val data = mutableListOf<ImageModel>()
 //            val apiDocs = readAssetToListTrim(this, "detail/text/Capcut Film 2.txt")
 //            for (i in pagFile.numImages() - 1 downTo 0 ) {
@@ -247,12 +266,25 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
     private fun initSelectionOverlay() {
         binding?.selectionOverlay?.onDeleteClickListener = {
             selectedLayer?.let { layer ->
-                val composition = (binding?.pagView?.composition as? PAGComposition)
-                composition?.removeLayer(layer)
+                val root = binding?.pagView?.composition as? PAGComposition
                 
                 // Also remove from GIF registry if it's a GIF
-                val i = gifAnimations.indexOfFirst { it.layer == layer }
-                if (i != -1) gifAnimations.removeAt(i)
+                val iGif = gifAnimations.indexOfFirst { it.layer.equals(layer) }
+                if (iGif != -1) gifAnimations.removeAt(iGif)
+                
+                // Update user tracking
+                var removedFromUserList = false
+                for (i in userAddedLayers.indices) {
+                    if (layer.equals(userAddedLayers[i])) {
+                        userAddedLayers.removeAt(i)
+                        userAddedOptions.removeAt(i)
+                        removedFromUserList = true
+                        break
+                    }
+                }
+                
+                // Remove from composition
+                root?.removeLayer(layer)
                 
                 selectedLayer = null
                 binding?.selectionOverlay?.updateSelection(null, android.graphics.Matrix())
@@ -265,49 +297,84 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                     showEditDialog(layer, binding?.pagView!!)
                 } else {
                     // Check simulated text
+                    val selectable = findSelectableLayer(layer)
                     var matchedOptions: TextOptions? = null
-                    var matchedLayer: org.libpag.PAGLayer? = null
-                    for (key in textOptionsMap.keys) {
-                        if (key == layer || key.equals(layer)) {
-                            matchedOptions = textOptionsMap[key]
-                            matchedLayer = key
-                            break
+
+                    if (selectable != null) {
+                        for (i in userAddedLayers.indices) {
+                            if (selectable.equals(userAddedLayers[i])) {
+                                matchedOptions = userAddedOptions.getOrNull(i)
+                                break
+                            }
                         }
                     }
-                    if (matchedOptions != null && matchedLayer is PAGImageLayer) {
-                        showEditDialogForBitmapText(matchedLayer, matchedOptions, binding?.pagView!!)
+
+                    if (matchedOptions != null && selectable is PAGImageLayer) {
+                        showEditDialogForBitmapText(selectable, matchedOptions, binding?.pagView!!)
+                    } else if (selectable is PAGImageLayer && (selectable.layerName()?.contains("image_") == true)) {
+                        layerToReplace = selectable
+                        pickImageReplacementLauncher.launch("image/*")
                     }
                 }
             }
         }
     }
 
-    private fun isLayerEditable(layer: org.libpag.PAGLayer?): Boolean {
-        if (layer == null) return false
-        if (layer is PAGTextLayer) return true
-        if (layer.layerName()?.contains("text_") == true) return true
+    private fun findSelectableLayer(layer: org.libpag.PAGLayer?): org.libpag.PAGLayer? {
+        if (layer == null) return null
+        var current = layer
+        var selectableTemplateItem: org.libpag.PAGLayer? = null
         
-        // Check textOptionsMap for simulated bitmap text
-        for (txtLayer in textOptionsMap.keys) {
-            if (txtLayer == layer || txtLayer.equals(layer)) {
-                return true
+        while (current != null) {
+            // Check if this ancestor is a root-level user-added component
+            for (i in userAddedLayers.indices) {
+                if (current.equals(userAddedLayers[i])) return current
+            }
+            
+            // Collect named template layers as we climb
+            val name = current.layerName() ?: ""
+            if (name.contains("image_") || name.contains("text_")) {
+                selectableTemplateItem = current
+            }
+            
+            val parent = current.parent()
+            if (parent == null || parent.equals(current)) break
+            current = parent
+        }
+        return selectableTemplateItem
+    }
+
+    private fun isLayerEditable(layer: org.libpag.PAGLayer?): Boolean {
+        val selectable = findSelectableLayer(layer) ?: return false
+        
+        // Check if it's a user-added text layer
+        for (i in userAddedLayers.indices) {
+            if (selectable.equals(userAddedLayers[i])) {
+                return userAddedOptions.getOrNull(i) != null
             }
         }
-        return false
+        
+        val name = selectable.layerName() ?: ""
+        return selectable is PAGTextLayer || name.contains("text_") || name.contains("image_")
+    }
+
+    private fun replaceImageInLayer(uri: Uri, layer: PAGImageLayer) {
+        Glide.with(this)
+            .asBitmap()
+            .load(uri)
+            .into(object : CustomTarget<Bitmap>() {
+                override fun onResourceReady(resource: Bitmap, transition: Transition<in Bitmap>?) {
+                    val pagImage = PAGImage.FromBitmap(resource)
+                    layer.replaceImage(pagImage)
+                    binding?.pagView?.flush()
+                    Toast.makeText(this@DemoActivity, "Image Replaced", Toast.LENGTH_SHORT).show()
+                }
+                override fun onLoadCleared(placeholder: Drawable?) {}
+            })
     }
 
     private fun isLayerSelectable(layer: org.libpag.PAGLayer?): Boolean {
-        if (layer == null) return false
-        val name = layer.layerName() ?: ""
-        if (name.contains("img_") || name.contains("text_")) return true
-        
-        // Check simulated text
-        for (txtLayer in textOptionsMap.keys) {
-            if (txtLayer == layer || txtLayer.equals(layer)) {
-                return true
-            }
-        }
-        return false
+        return findSelectableLayer(layer) != null
     }
 
     private fun showEditDialog(layer: PAGTextLayer, pagView: PAGView) {
@@ -369,6 +436,7 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
         binding?.btnAddSticker?.setOnClickListener { addStickerLayer() }
         binding?.btnAddImage?.setOnClickListener { pickImageLauncher.launch("image/*") }
         binding?.btnAddGif?.setOnClickListener { pickGifLauncher.launch("image/gif") }
+        binding?.btnReplaceImage?.setOnClickListener { pickGlobalReplaceLauncher.launch("image/*") }
     }
 
     private fun addTextLayer() {
@@ -390,10 +458,11 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
         })
 
         composition.addLayer(newLayer)
+        userAddedLayers.add(newLayer)
+        userAddedOptions.add(options)
         pagView.composition = composition
         pagView.flush()
 
-        textOptionsMap[newLayer] = options
         showEditDialogForBitmapText(newLayer, options, pagView)
     }
 
@@ -468,12 +537,32 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
 
                 val newLayer = createTextBitmapLayer(newOptions, composition)
                 if (newLayer != null) {
+                    val root = composition
+                    val rootIndex = root.getLayerIndex(layer)
+                    
                     composition.removeLayer(layer)
                     newLayer.setMatrix(oldMatrix)
-                    composition.addLayer(newLayer)
                     
-                    textOptionsMap.remove(layer)
-                    textOptionsMap[newLayer] = newOptions
+                    if (rootIndex != -1) {
+                        composition.addLayerAt(newLayer, rootIndex)
+                    } else {
+                        composition.addLayer(newLayer)
+                    }
+
+                    // Update user tracking
+                    var updated = false
+                    for (i in userAddedLayers.indices) {
+                        if (layer.equals(userAddedLayers[i])) {
+                            userAddedLayers[i] = newLayer
+                            userAddedOptions[i] = newOptions
+                            updated = true
+                            break
+                        }
+                    }
+                    if (!updated) {
+                        userAddedLayers.add(newLayer)
+                        userAddedOptions.add(newOptions)
+                    }
                     
                     if (selectedLayer == layer) {
                         selectedLayer = newLayer
@@ -508,6 +597,8 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
             val imageLayer = PAGImageLayer.Make(movie.width(), movie.height(), 10000000)
             imageLayer.setMatrix(android.graphics.Matrix().apply { postTranslate(100f, 100f) })
             composition.addLayer(imageLayer)
+            userAddedLayers.add(imageLayer)
+            userAddedOptions.add(null) // Not a text layer
 
             val bitmap = Bitmap.createBitmap(movie.width(), movie.height(), Bitmap.Config.ARGB_8888)
             val canvas = android.graphics.Canvas(bitmap)
@@ -549,6 +640,8 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
         if (stickerFile != null) {
             stickerFile.setTimeStretchMode(PAGTimeStretchMode.None)
             composition.addLayer(stickerFile)
+            userAddedLayers.add(stickerFile)
+            userAddedOptions.add(null) // Not a text layer
             pagView.composition = composition
             pagView.flush()
             Toast.makeText(this, "Sticker Layer Added", Toast.LENGTH_SHORT).show()
@@ -573,10 +666,51 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                         android.graphics.Matrix().apply { postTranslate(100f, 100f) })
 
                     composition.addLayer(imageLayer)
+                    userAddedLayers.add(imageLayer)
+                    userAddedOptions.add(null) // Not a text layer
                     pagView.composition = composition
                     pagView.flush()
                     Toast.makeText(this@DemoActivity, "Image Layer Added", Toast.LENGTH_SHORT)
                         .show()
+                }
+
+                override fun onLoadCleared(placeholder: Drawable?) {}
+            })
+    }
+
+    private fun globalReplaceImage(uri: Uri) {
+        val pagView = binding?.pagView ?: return
+        val composition = pagView.composition ?: return
+
+        Glide.with(this)
+            .asBitmap()
+            .load(uri)
+            .into(object : CustomTarget<Bitmap>() {
+                override fun onResourceReady(resource: Bitmap, transition: Transition<in Bitmap>?) {
+                    val pagImage = PAGImage.FromBitmap(resource)
+                    var count = 0
+                    
+                    fun processComposition(comp: PAGComposition) {
+                        for (i in 0 until comp.numChildren()) {
+                            val child = comp.getLayerAt(i)
+                            if (child.layerName() == "image_0" && child is PAGImageLayer) {
+                                child.replaceImage(pagImage)
+                                count++
+                            } else if (child is PAGComposition) {
+                                processComposition(child)
+                            }
+                        }
+                    }
+
+                    if (composition is PAGComposition) {
+                        processComposition(composition)
+                    } else if (composition.layerName() == "image" && composition is PAGImageLayer) {
+                        composition.replaceImage(pagImage)
+                        count++
+                    }
+
+                    pagView.flush()
+                    Toast.makeText(this@DemoActivity, "Replaced image in $count layers", Toast.LENGTH_SHORT).show()
                 }
 
                 override fun onLoadCleared(placeholder: Drawable?) {}
@@ -645,21 +779,13 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                                 "Checking layer: ${layer.layerName()} type: ${layer.javaClass.simpleName}"
                             )
 
-                            var isSimulatedText = false
-                            for (txtLayer in textOptionsMap.keys) {
-                                if (txtLayer == layer || txtLayer.equals(layer)) {
-                                    isSimulatedText = true
-                                    break
-                                }
-                            }
+                            // (Log removed for brevity)
 
-                            // If it's an Image Layer, PAGFile, or Text Layer, allow move/zoom
-                            if (layer is PAGImageLayer || layer is PAGFile || layer is PAGTextLayer || layer.layerName()
-                                    ?.startsWith("img_") == true || layer.layerName()
-                                    ?.startsWith("text_") == true || isSimulatedText
-                            ) {
-                                selectedLayer = layer
-                                Log.d(TAG, "Selected layer for manipulation: ${layer.layerName()}")
+                            // If it's a selectable layer, allow move/zoom
+                            val selectable = findSelectableLayer(layer)
+                            if (selectable != null) {
+                                selectedLayer = selectable
+                                Log.d(TAG, "Selected layer for manipulation: ${selectable.layerName()}")
 
                                 v.parent.requestDisallowInterceptTouchEvent(true)
 
@@ -676,15 +802,15 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                                 lastX = touchPoints[0]
                                 lastY = touchPoints[1]
 
-                                val bounds = layer.getBounds()
+                                val bounds = selectable.getBounds()
                                 pivotX = bounds.centerX()
                                 pivotY = bounds.centerY()
 
-                                currentLayerMatrix.set(layer.matrix())
+                                currentLayerMatrix.set(selectable.matrix())
                                 
                                 val totalMatrix = pagView.matrix()
-                                totalMatrix.preConcat(layer.getTotalMatrix())
-                                binding?.selectionOverlay?.updateSelection(layer, totalMatrix, isLayerEditable(layer))
+                                totalMatrix.preConcat(selectable.getTotalMatrix())
+                                binding?.selectionOverlay?.updateSelection(selectable, totalMatrix, isLayerEditable(selectable))
                                 break
                             }
                         }
@@ -753,19 +879,28 @@ class DemoActivity : AppCompatActivity(), OnImportListener {
                                     return@setOnTouchListener true
                                 }
 
-                                // Match the layer for simulated text (bitmap-based)
+                                // Match the layer for simulated text (bitmap-based) or template image
+                                val selectable = findSelectableLayer(layer)
                                 var matchedOptions: TextOptions? = null
-                                var matchedLayer: org.libpag.PAGLayer? = null
-                                for (key in textOptionsMap.keys) {
-                                    if (key == layer || key.equals(layer)) {
-                                        matchedOptions = textOptionsMap[key]
-                                        matchedLayer = key
-                                        break
+                                
+                                if (selectable != null) {
+                                    for (i in userAddedLayers.indices) {
+                                        if (selectable.equals(userAddedLayers[i])) {
+                                            matchedOptions = userAddedOptions.getOrNull(i)
+                                            break
+                                        }
                                     }
                                 }
 
-                                if (matchedOptions != null && matchedLayer is PAGImageLayer) {
-                                    showEditDialogForBitmapText(matchedLayer, matchedOptions, pagView)
+                                if (matchedOptions != null && selectable is PAGImageLayer) {
+                                    showEditDialogForBitmapText(selectable, matchedOptions, pagView)
+                                    selectedLayer = null
+                                    binding?.selectionOverlay?.updateSelection(null, android.graphics.Matrix())
+                                    v.parent.requestDisallowInterceptTouchEvent(false)
+                                    return@setOnTouchListener true
+                                } else if (selectable is PAGImageLayer && (selectable.layerName()?.contains("image_") == true)) {
+                                    layerToReplace = selectable
+                                    pickImageReplacementLauncher.launch("image/*")
                                     selectedLayer = null
                                     binding?.selectionOverlay?.updateSelection(null, android.graphics.Matrix())
                                     v.parent.requestDisallowInterceptTouchEvent(false)

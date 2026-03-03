@@ -85,6 +85,13 @@
                         android:text="Add GIF" />
 
                     <androidx.appcompat.widget.AppCompatButton
+                        android:id="@+id/btn_replace_image"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:text="Replace" />
+
+                    <androidx.appcompat.widget.AppCompatButton
                         android:id="@+id/btn_export_gif"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
